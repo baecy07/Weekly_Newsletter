@@ -29,6 +29,6 @@ HEADERS = {
 INVEN_NEWS_LIST_URL = "https://www.inven.co.kr/webzine/news/?hotnews=1"
 AITIMES_NEWS_LIST_URL = "https://www.aitimes.com/news/articleList.html?sc_section_code=S1N1"
 
-# 조회일 기준 N일 이내 기사만 수집 (0이면 기간 제한 없음)
-ARTICLE_DAYS_LIMIT = int(os.getenv("ARTICLE_DAYS_LIMIT", "7"))
+# 조회일 기준 7일 이내 기사만 수집
+ARTICLE_DAYS_LIMIT = 7
 

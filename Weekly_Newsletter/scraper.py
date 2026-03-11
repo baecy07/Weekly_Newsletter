@@ -4,6 +4,7 @@ import re
 import time
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
+from urllib.parse import urlparse, parse_qs, urlunparse
 from typing import List, Optional
 
 import requests
@@ -18,7 +19,7 @@ from config import (
 )
 
 # 인벤 기사 링크 패턴: webzine/news?news=숫자
-INVEN_NEWS_LINK_RE = re.compile(r"news=\d+", re.IGNORECASE)
+INVEN_NEWS_LINK_RE = re.compile(r"(?:[?&]news=\d+|/news/\d+)", re.IGNORECASE)
 
 # 날짜 파싱용: YYYY.MM.DD, YYYY-MM-DD, YYYY/MM/DD, MM.DD(연도 없으면 올해)
 DATE_YMD_RE = re.compile(r"(\d{4})[.\-/](\d{1,2})[.\-/](\d{1,2})")
@@ -42,6 +43,16 @@ def _get_soup(url: str) -> BeautifulSoup:
     if not resp.encoding or resp.encoding.lower() == "iso-8859-1":
         resp.encoding = resp.apparent_encoding
     return BeautifulSoup(resp.text, "html.parser")
+
+
+def _normalize_article_url(url: str) -> str:
+    """불필요한 추적 파라미터를 제거해 같은 기사의 URL을 정규화."""
+    parsed = urlparse(url)
+    qs = parse_qs(parsed.query)
+    normalized_query = ""
+    if "news" in qs and qs["news"]:
+        normalized_query = f"news={qs['news'][0]}"
+    return urlunparse((parsed.scheme, parsed.netloc, parsed.path, parsed.params, normalized_query, ""))
 
 
 def _parse_article_date(value: Optional[str]) -> Optional[date]:
@@ -69,18 +80,23 @@ def _parse_article_date(value: Optional[str]) -> Optional[date]:
         except ValueError:
             pass
     # datetime 속성 (HTML time 등)
-    for fmt in ("%Y-%m-%d", "%Y.%m.%d", "%Y-%m-%dT%H:%M:%S", "%Y-%m-%dT%H:%M:%S%z"):
+    for fmt in ("%Y-%m-%d", "%Y.%m.%d", "%Y/%m/%d", "%Y-%m-%dT%H:%M:%S", "%Y-%m-%dT%H:%M:%S%z"):
         try:
-            return datetime.strptime(s[:10], "%Y-%m-%d").date()
+            return datetime.strptime(s, fmt).date()
         except ValueError:
             pass
+    # ISO 타입이면서 뒤에 시/분/초가 붙는 경우
+    try:
+        return datetime.fromisoformat(s.replace("Z", "+00:00")).date()
+    except ValueError:
+        pass
     return None
 
 
 def _filter_articles_within_days(articles: List[Article], days: int) -> List[Article]:
     """
     조회일(오늘) 기준 days 일 이내 기사만 남김.
-    published_at 이 없거나 파싱 불가면 포함 (누락 방지).
+    published_at 이 없거나 파싱 불가면 제외 (최근 7일 엄격 적용).
     """
     if days <= 0:
         return articles
@@ -89,10 +105,7 @@ def _filter_articles_within_days(articles: List[Article], days: int) -> List[Art
     result: List[Article] = []
     for a in articles:
         d = _parse_article_date(a.published_at)
-        if d is None:
-            result.append(a)
-            continue
-        if cutoff <= d <= today:
+        if d is not None and cutoff <= d <= today:
             result.append(a)
     return result
 
@@ -107,16 +120,16 @@ def fetch_inven_articles(limit: int = 10, delay_sec: float = 0.5) -> List[Articl
 
     soup = _get_soup(INVEN_NEWS_LIST_URL)
 
+    candidates = soup.select(
+        "article a[href], li a[href], .list a[href], .news a[href], .news_list a[href], a[href*='news=']"
+    ) or soup.find_all("a", href=True)
+
     # 기사 링크: href에 news=숫자 가 있는 a 태그만 (목록/카테고리 링크 제외)
-    for a in soup.find_all("a", href=True):
-        href = a["href"]
-        if not INVEN_NEWS_LINK_RE.search(href):
-            continue
-        # 목록 페이지 자체 링크 제외 (news= 없이 hotnews만 있는 경우는 이미 위에서 제외됨)
-        if "webzine" not in href and "inven.co.kr" not in href:
+    for a in candidates:
+        href = a.get("href", "")
+        if not href or not INVEN_NEWS_LINK_RE.search(href):
             continue
 
-        # 절대 URL
         if href.startswith("//"):
             url = "https:" + href
         elif href.startswith("/"):
@@ -124,18 +137,31 @@ def fetch_inven_articles(limit: int = 10, delay_sec: float = 0.5) -> List[Articl
         else:
             url = href
 
-        # 쿼리 정규화로 중복 제거 (같은 기사가 여러 번 링크된 경우)
+        if "inven.co.kr" not in url:
+            continue
+
+        url = _normalize_article_url(url)
+
         if url in seen_urls:
             continue
         seen_urls.add(url)
 
-        title = a.get_text(strip=True)
-        if not title or len(title) < 2:
-            continue
+        title = (
+            a.get("title")
+            or a.get_text(" ", strip=True)
+            or (a.select_one("img") and a.select_one("img").get("alt"))
+            or ""
+        ).strip()
 
         try:
             article_content, published_at = _fetch_inven_article(url)
         except Exception:
+            continue
+
+        if len(title) < 2:
+            title = _extract_inven_title_from_url_or_content(url, article_content)
+
+        if len(title) < 2:
             continue
 
         articles.append(
@@ -155,6 +181,21 @@ def fetch_inven_articles(limit: int = 10, delay_sec: float = 0.5) -> List[Articl
         time.sleep(delay_sec)
 
     return articles
+
+
+def _extract_inven_title_from_url_or_content(url: str, content: str) -> str:
+    """앵커 텍스트가 없을 때 기사 URL 또는 본문 첫 줄로 제목 추정."""
+    parsed = urlparse(url)
+    qs = parse_qs(parsed.query)
+    if "news" in qs and qs["news"]:
+        guessed = f"inven-news-{qs['news'][0]}"
+    else:
+        guessed = ""
+
+    first_line = (content.splitlines()[0].strip() if content else "")
+    if first_line and len(first_line) >= 2:
+        return first_line[:120]
+    return guessed
 
 
 def _parse_inven_article_date(soup: BeautifulSoup) -> Optional[str]:
@@ -297,4 +338,3 @@ def fetch_all_articles(limit_per_source: int = 10) -> List[Article]:
     aitimes_articles = fetch_aitimes_articles(limit=limit_per_source)
     combined = inven_articles + aitimes_articles
     return _filter_articles_within_days(combined, ARTICLE_DAYS_LIMIT)
-
