@@ -49,7 +49,12 @@ def process_articles(articles: List[Article]) -> None:
 
 def main() -> None:
     print("인벤/AI타임스 기사 수집 중...")
-    articles = fetch_all_articles(limit_per_source=10)
+    try:
+        articles = fetch_all_articles(limit_per_source=10)
+    except Exception as e:
+        print(f"기사 수집 중 오류 발생: {e}")
+        print("네트워크/프록시 설정 및 대상 사이트 접근 가능 여부를 확인하세요.")
+        return
 
     if not articles:
         print("수집된 기사가 없습니다.")

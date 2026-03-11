@@ -1,17 +1,12 @@
 from __future__ import annotations
 
 import json
-from typing import Dict, Any
+from typing import Dict, Any, Optional
 
 from openai import OpenAI
 
 from config import OPENAI_API_KEY, OPENAI_MODEL, OPENAI_TIMEOUT
 from scraper import Article
-
-if not OPENAI_API_KEY:
-    raise RuntimeError("OPENAI_API_KEY 가 .env 에 설정되어 있지 않습니다.")
-
-client = OpenAI(api_key=OPENAI_API_KEY, timeout=OPENAI_TIMEOUT)
 
 
 SYSTEM_PROMPT = """
@@ -41,18 +36,66 @@ SYSTEM_PROMPT = """
   "is_selected": true 또는 false,
   "category": "게임" 또는 "AI",
   "importance": 1~5 사이의 정수,
+  "reason_tags": ["market", "competition", "regulation", "technology", "business_model", "risk"] 중 1개 이상,
   "summary": "핵심 3줄 요약. 문장은 줄바꿈(\\n)으로 구분합니다.",
   "insight": "본부 전략 관점에서의 1줄 시사점"
 }
+
+[선정 판단 규칙]
+- 아래 중 1개 이상에 강하게 해당하면 is_selected=true:
+  1) 시장 규모/성장률/매출/수익성/점유율 변화
+  2) 주요 경쟁사(빅테크/주요 게임사)의 전략 변화, 투자, 출시, 제휴, 철수
+  3) 규제/정책/법무 이슈(국가 법안, 판결, 저작권, 개인정보, 플랫폼 정책)
+  4) 실무 도입 가능한 기술 변화(LLM 성능/비용 혁신, 자동화 생산성 영향)
+- 아래에 해당하면 원칙적으로 is_selected=false:
+  - 단순 업데이트/이벤트/점검/홍보성 기사
+  - 단순 인사 이동/수상/행사 스케치
+  - 구체적 수치나 전략 변화 근거가 없는 단순 보도자료
+
+[importance 기준]
+- 5: 사업 방향/예산/로드맵 수정이 필요한 수준
+- 4: 분기 내 대응 전략 수립이 필요한 수준
+- 3: 추적 관찰 가치가 높은 수준
+- 2: 참고용 일반 동향
+- 1: 실무 의사결정 기여도가 낮음
 """.strip()
 
 
+EXCLUDE_KEYWORDS = (
+    "업데이트", "점검", "이벤트", "사전예약", "출시 기념", "쿠폰", "캐시백", "체험단", "기념",
+    "화보", "인터뷰", "행사", "리뷰", "공개 테스트", "패치노트",
+)
+
+STRATEGIC_KEYWORDS = (
+    "매출", "점유율", "투자", "인수", "합병", "규제", "법안", "저작권", "정책", "실적",
+    "파트너십", "출시", "모델", "GPU", "비용", "생산성", "수익화", "시장", "전략",
+)
+
+_client: Optional[OpenAI] = None
+
+
+def _get_client() -> OpenAI:
+    global _client
+    if _client is None:
+        if not OPENAI_API_KEY:
+            raise RuntimeError("OPENAI_API_KEY 가 .env 에 설정되어 있지 않습니다.")
+        _client = OpenAI(api_key=OPENAI_API_KEY, timeout=OPENAI_TIMEOUT)
+    return _client
+
+
+def _rule_based_gate(article: Article) -> bool:
+    text = f"{article.title}\n{article.content[:1500]}"
+    lower = text.lower()
+    if any(k.lower() in lower for k in EXCLUDE_KEYWORDS):
+        return False
+    if any(k.lower() in lower for k in STRATEGIC_KEYWORDS):
+        return True
+    return False
+
+
 def analyze_article(article: Article) -> Dict[str, Any]:
-    """
-    OpenAI API 를 호출하여 기사 1개를 분석하고 JSON 결과를 반환.
-    파싱 실패 시 is_selected=False 로 떨어지도록 방어적으로 처리.
-    """
     hint = "game" if article.category_hint == "game" else "ai"
+    gate_selected = _rule_based_gate(article)
 
     user_prompt = f"""
 [기사 메타 정보]
@@ -68,6 +111,7 @@ def analyze_article(article: Article) -> Dict[str, Any]:
 """.strip()
 
     try:
+        client = _get_client()
         response = client.chat.completions.create(
             model=OPENAI_MODEL,
             messages=[
@@ -75,6 +119,7 @@ def analyze_article(article: Article) -> Dict[str, Any]:
                 {"role": "user", "content": user_prompt},
             ],
             temperature=0.2,
+            response_format={"type": "json_object"},
         )
     except Exception as e:
         return {
@@ -87,7 +132,6 @@ def analyze_article(article: Article) -> Dict[str, Any]:
 
     content = response.choices[0].message.content or ""
 
-    # JSON 파싱
     try:
         data = json.loads(content)
     except Exception:
@@ -119,6 +163,14 @@ def analyze_article(article: Article) -> Dict[str, Any]:
     summary = data.get("summary") or ""
     insight = data.get("insight") or ""
 
+    if is_selected and not gate_selected:
+        lowered = f"{summary}\n{insight}".lower()
+        if not any(k.lower() in lowered for k in STRATEGIC_KEYWORDS):
+            is_selected = False
+
+    if is_selected and (not summary.strip() or not insight.strip()):
+        is_selected = False
+
     return {
         "is_selected": is_selected,
         "category": category,
@@ -126,4 +178,3 @@ def analyze_article(article: Article) -> Dict[str, Any]:
         "summary": summary,
         "insight": insight,
     }
-
